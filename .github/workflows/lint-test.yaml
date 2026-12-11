@@ -1,0 +1,111 @@
+name: Lint and Validate Charts
+
+on:
+  pull_request:
+    paths:
+      - 'charts/**'
+      - '.github/workflows/lint-test.yaml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'charts/**'
+      - '.github/workflows/lint-test.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-validate:
+    name: Lint, render, and validate charts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Helm 3
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: 'v3.22.2'
+          checksum-policy: 'required'
+
+      - name: Install kubeconform
+        env:
+          KUBECONFORM_VERSION: v0.8.0
+          KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+        run: |
+          set -euo pipefail
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/kubeconform.XXXXXX")"
+          tarball="kubeconform-linux-amd64.tar.gz"
+          curl -fsSL \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/${tarball}" \
+            -o "${work_dir}/${tarball}"
+          echo "${KUBECONFORM_SHA256}  ${work_dir}/${tarball}" | sha256sum -c -
+          tar -xzf "${work_dir}/${tarball}" -C "${work_dir}" kubeconform
+          install -d "${RUNNER_TEMP}/bin"
+          install -m 0755 "${work_dir}/kubeconform" "${RUNNER_TEMP}/bin/kubeconform"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: 'v0.77.0'
+
+      - name: Build dependencies, lint, render, and validate charts
+        run: |
+          set -euo pipefail
+          render_dir="${RUNNER_TEMP}/rendered-manifests"
+          rm -rf "${render_dir}"
+          mkdir -p "${render_dir}"
+
+          for chart_dir in charts/*/; do
+            [ -f "${chart_dir}Chart.yaml" ] || continue
+            chart="${chart_dir%/}"
+            chart_name="$(basename "${chart}")"
+
+            echo "::group::${chart_name}"
+            echo "Building dependencies for ${chart}"
+            helm dependency build "${chart}"
+
+            echo "Linting ${chart}"
+            helm lint "${chart}"
+
+            if grep -Eq '^type:[[:space:]]*["'\'']?library["'\'']?([[:space:]]*(#.*)?)?$' "${chart}/Chart.yaml"; then
+              echo "Skipping helm template and kubeconform for library chart ${chart_name}"
+              echo "::endgroup::"
+              continue
+            fi
+
+            # charts/azure-gar-cred requires customer-specific values that are
+            # intentionally empty by default (azure.clientId, azure.tenantId,
+            # gcp.providerId, gcp.serviceAccountEmail), so `helm template` with
+            # default values fails on the base commit. Keep dependency build and
+            # `helm lint` enabled above, and exclude only default-values render
+            # and kubeconform validation.
+            if [ "${chart_name}" = "azure-gar-cred" ]; then
+              echo "Skipping helm template and kubeconform for ${chart_name} (requires non-empty customer values)"
+              echo "::endgroup::"
+              continue
+            fi
+
+            rendered_file="${render_dir}/${chart_name}.yaml"
+            echo "Rendering ${chart}"
+            helm template test "${chart}" > "${rendered_file}"
+
+            echo "Validating ${rendered_file} with kubeconform"
+            kubeconform -strict -ignore-missing-schemas -summary "${rendered_file}"
+            echo "::endgroup::"
+          done
+
+      - name: Scan rendered manifests with Trivy (report-only)
+        run: |
+          set -euo pipefail
+          trivy config --exit-code 0 "${RUNNER_TEMP}/rendered-manifests"
